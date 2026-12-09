@@ -13,6 +13,11 @@ LastOut starts AI coding agents without anyone watching, on repos you can push t
 - A second agent reviews the diff. Without its approval nothing is pushed.
 - What is pushed is a draft PR on a `lastout/...` branch. A person decides about the merge.
 
+**CI logs and your own diffs reach an agent too.** The repair try for a failing LastOut PR hands the end of the
+failed CI log to the worker, and the `review` step hands your commits of the day to the reviewer. Both are
+marked as data. The same limits apply: separate worktree, no push by the agent, second agent approves.
+The reviewer of your commits runs outside the repo and changes nothing.
+
 **Package managers run on your machine.** To update dependencies and run tests, the worker may call `npm`,
 `yarn`, `pnpm`, `cargo`, `go`, `pip` and `uv`. Install scripts from package registries run with your user's
 rights. Set `fix_vulns = false`, or switch steps off per repo, where you do not want that.
@@ -23,8 +28,8 @@ removed worktree go with it.
 **`kill_orphans` and `reclaim_disk`** are off by default. Both act on name patterns and can hit things you
 wanted to keep.
 
-**Secrets.** The Mattermost webhook URL is read from the environment and passed to `curl` on standard input,
-so it does not show up in the process list. Prompts and agent output are kept as plain files under
+**Secrets.** The Mattermost webhook URL and the bot token are read from the environment and passed to `curl`
+on standard input, so they do not show up in the process list. Prompts and agent output are kept as plain files under
 `~/.local/state/lastout/`; they can contain text from private repos.
 
 ## Reporting a problem

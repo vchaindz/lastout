@@ -25,6 +25,8 @@ More keys:
 |---|---|---|
 | `armed` | `false` | Without it every run is report-only, like `--dry-run` |
 | `fix_vulns` | `true` | Prepare a draft PR that raises vulnerable dependencies |
+| `repair_prs` | `true` | One repair try for a LastOut PR with failing checks |
+| `review_commits` | `true` | Let a reviewer agent read your commits since the last run |
 | `orphan_hours` | `12` | Minimum age before a parentless agent process counts as orphan |
 | `orphan_patterns` | `["claude", "codex", "gemini", "mcp"]` | Command line must contain one of these |
 | `kill_orphans` | `false` | Kill orphans instead of only reporting them |
