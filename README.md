@@ -1,32 +1,22 @@
 # LastOut
 
-The last one out of the office. LastOut runs after you leave and looks after the git repos you worked in:
-it syncs them, removes merged worktrees and branches, tells you what you left behind, scans for new
-vulnerabilities, and lets AI coding agents (Claude Code, Codex, Gemini CLI) prepare reviewed draft PRs for
-new issues, stale docs and vulnerable dependencies. In the morning you get one short report.
+**The last one out of the office tidies up and turns off the lights. LastOut does that for your git repos.**
 
-> **Status: early.** Built and used on one Linux machine. Covered by tests with fake agents, by dry runs on
-> real repos, and by real runs with Claude Code as worker and Codex as reviewer. Not yet run for real: the
-> `update` step, `kill_orphans`, `reclaim_disk`, PR repair, the Mattermost bot account, Gemini CLI, Codex as
-> worker. Expect rough
-> edges and read the safety section first.
+[![ci](https://github.com/vchaindz/lastout/actions/workflows/ci.yml/badge.svg)](https://github.com/vchaindz/lastout/actions/workflows/ci.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg)
 
-## Contents
+You leave with three worktrees open, two unpushed branches and an issue you meant to look at. LastOut
+starts after you are gone. It syncs the repos you worked in, removes what is merged, scans for new
+vulnerabilities, and lets AI coding agents (Claude Code, Codex, Gemini CLI) prepare draft PRs for new issues,
+stale docs and vulnerable dependencies. One agent writes, a different one reviews, and nothing is ever
+merged for you.
 
-- [What a report looks like](#what-a-report-looks-like)
-- [Safety model](#safety-model)
-- [Requirements](#requirements)
-- [Set it up](#set-it-up)
-- [Commands](#commands)
-- [Steps](#steps)
-- [Configure](#configure)
-- [Report to Mattermost](#report-to-mattermost)
-- [Where things are](#where-things-are)
-- [Troubleshooting](#troubleshooting)
-- [Known limits](#known-limits)
-- [Development](#development)
+![A LastOut run: sync, cleanup, leftovers, a vulnerability fix PR, an issue PR and a commit review](docs/demo.gif)
 
-## What a report looks like
+*A real run, recorded on a throwaway repo with stand-ins for `gh`, the scanner and the agents.*
+
+In the morning, this waits for you:
 
 ```text
 # LastOut 2026-12-09 19:00
@@ -48,6 +38,54 @@ new issues, stale docs and vulnerable dependencies. In the morning you get one s
 ```
 
 Only things that happened or need you get a line.
+
+## Try it in a minute
+
+```sh
+cargo install --git https://github.com/vchaindz/lastout
+lastout repos
+lastout run
+```
+
+`repos` lists the repos it would work on, and why it drops the others. `run` prints what it would do:
+LastOut changes nothing until you put `armed = true` in the config. Like the report? Go on with
+[Set it up](#set-it-up).
+
+> **Status: early.** Built and used on one Linux machine. Covered by tests with fake agents, by dry runs on
+> real repos, and by real runs with Claude Code as worker and Codex as reviewer. Not yet run for real: the
+> `update` step, `kill_orphans`, `reclaim_disk`, PR repair, the Mattermost bot account, Gemini CLI, Codex as
+> worker. Expect rough edges and read the [safety model](#safety-model) first.
+
+## What happens overnight
+
+| You left behind | You find in the morning | Step |
+|---|---|---|
+| Repos behind `origin` | Fetched and fast-forwarded | `sync` |
+| Merged worktrees and branches | Gone, when merged and clean | `cleanup` |
+| Uncommitted files, unpushed commits, stashes | A list, so nothing is forgotten | `leftovers` |
+| Dependencies with new vulnerabilities | Findings, worst first, and a draft PR with the fixes | `vulns` |
+| New issues | Draft PRs | `issues` |
+| `CLAUDE.md` and `README.md` behind the code | A draft PR | `docs` |
+| The commits you made today | Likely bugs, found by a reviewer agent | `review` |
+| Open PRs with failing checks or conflicts | A list with links | `prs` |
+| Agent processes without a session, old build output | A list; killing and deleting are opt-in | `processes`, `disk` |
+| Outdated agent CLIs | Updated | `update` |
+
+Details for each step: [Steps](#steps).
+
+## Contents
+
+- [Safety model](#safety-model)
+- [Requirements](#requirements)
+- [Set it up](#set-it-up)
+- [Commands](#commands)
+- [Steps](#steps)
+- [Configure](#configure)
+- [Report to Mattermost](#report-to-mattermost)
+- [Where things are](#where-things-are)
+- [Troubleshooting](#troubleshooting)
+- [Known limits](#known-limits)
+- [Development](#development)
 
 ## Safety model
 
@@ -221,7 +259,17 @@ Once per run:
 | `disk` | Finds build output (`target/`, `node_modules/`, `dist/`, `.venv/`) that git ignores, in repos untouched for 30 days | only with `reclaim_disk` |
 | `update` | Updates Claude Code, Codex and Gemini CLI and their plugins | updates |
 
-How a draft PR is made: the worker agent edits in its own worktree under the state folder. A different agent
+### How a draft PR is made
+
+```mermaid
+flowchart LR
+    A[Issue, stale docs or<br>vulnerable dependency] --> B[Worker agent edits<br>in its own worktree]
+    B --> C{A different agent<br>reviews the diff}
+    C -- APPROVE --> D[LastOut pushes the branch<br>and opens a draft PR]
+    C -- rejected --> E[Branch stays local,<br>report names it]
+```
+
+The worker agent edits in its own worktree under the state folder. A different agent
 reviews the diff and must answer `APPROVE`. Only then LastOut pushes the branch and opens the draft PR, with
 the review in the PR text. A rejected change is not pushed: its branch stays local and the report names it.
 
