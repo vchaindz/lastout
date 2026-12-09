@@ -306,7 +306,7 @@ echo 'LASTOUT_MATTERMOST_WEBHOOK=https://chat.example.com/hooks/xxx' > ~/.config
 chmod 600 ~/.config/lastout/env
 ```
 
-**Bot account:** a short message with the full report attached as file `lastout-report.md`. Create a bot
+**Bot account:** a short message with the full report attached as HTML file `lastout-report.html`. Create a bot
 account in Mattermost (Integrations, Bot Accounts), add it to the channel, and set all three values. They
 win over the webhook.
 

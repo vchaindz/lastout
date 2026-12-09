@@ -985,7 +985,7 @@ fn bot_account_uploads_report_file_then_posts_it() {
         "token must not be in argv: {argv}"
     );
     assert!(
-        argv.contains("channel_id=chan9") && argv.contains("lastout-report.md"),
+        argv.contains("channel_id=chan9") && argv.contains("lastout-report.html"),
         "{argv}"
     );
     let night = std::fs::read_dir(f.dir.path().join("state"))
@@ -1000,8 +1000,8 @@ fn bot_account_uploads_report_file_then_posts_it() {
         "{body}"
     );
     assert!(
-        std::fs::read_to_string(night.join("lastout-report.md"))
+        std::fs::read_to_string(night.join("lastout-report.html"))
             .unwrap()
-            .contains("sync")
+            .contains("<b>sync</b>")
     );
 }
