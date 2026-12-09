@@ -107,8 +107,8 @@ pub fn send_to_mattermost(dir: &Path, report: &str) -> Result<()> {
     if let (Some(url), Some(token), Some(channel)) = (var("URL"), var("TOKEN"), var("CHANNEL")) {
         let api = format!("{}/api/v4", url.trim_end_matches('/'));
         let auth = format!("header = \"Authorization: Bearer {token}\"");
-        let file = dir.join("lastout-report.md");
-        std::fs::write(&file, report)?;
+        let file = dir.join("lastout-report.html");
+        std::fs::write(&file, html(report))?;
         let uploaded = curl(
             &[
                 "--form-string",
@@ -152,6 +152,41 @@ pub fn send_to_mattermost(dir: &Path, report: &str) -> Result<()> {
         &[&format!("url = \"{url}\"")],
     )?;
     Ok(())
+}
+
+fn html(report: &str) -> String {
+    let escape = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let mut body = String::new();
+    let mut in_list = false;
+    for line in report.lines() {
+        let item = line.strip_prefix("- ");
+        if in_list && item.is_none() {
+            body += "</ul>\n";
+            in_list = false;
+        }
+        if let Some(item) = item {
+            if !in_list {
+                body += "<ul>\n";
+                in_list = true;
+            }
+            let (step, message) = item.split_once(": ").unwrap_or(("", item));
+            body += &format!("<li><b>{}</b> {}</li>\n", escape(step), escape(message));
+        } else if let Some(title) = line.strip_prefix("## ") {
+            body += &format!("<h2>{}</h2>\n", escape(title));
+        } else if let Some(title) = line.strip_prefix("# ") {
+            body += &format!("<h1>{}</h1>\n", escape(title));
+        }
+    }
+    if in_list {
+        body += "</ul>\n";
+    }
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>LastOut report</title>\n<style>body{{font:15px/1.5 system-ui,sans-serif;max-width:60em;margin:2em auto;padding:0 1em}}h2{{font-size:1.1em;border-bottom:1px solid #ccc;margin-top:1.5em}}li{{margin:.2em 0;overflow-wrap:anywhere}}</style></head><body>\n{body}</body></html>\n"
+    )
 }
 
 /// Runs curl with the secret lines on stdin as a config file; argv shows up in `ps`.
@@ -252,5 +287,14 @@ mod tests {
         );
         assert!(!text.contains("a/y"));
         assert!(diff(&old, &old, "mon", "tue").contains("No changes."));
+    }
+
+    #[test]
+    fn html_escapes_and_groups_lines() {
+        let page = html(
+            "# LastOut 1\n\n## a/x\n- sync: pulled <b> & more\n- vulns: 1 new\n\n## a/y\n- sync: ok\n",
+        );
+        assert!(page.contains("<h2>a/x</h2>\n<ul>\n<li><b>sync</b> pulled &lt;b&gt; &amp; more</li>\n<li><b>vulns</b> 1 new</li>\n</ul>\n<h2>a/y</h2>"), "{page}");
+        assert!(page.ends_with("</ul>\n</body></html>\n"), "{page}");
     }
 }
