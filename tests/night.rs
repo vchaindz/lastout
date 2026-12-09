@@ -101,7 +101,7 @@ reviewer = ["fake", "rev"]
 [agents.sleepy]
 worker = ["sh", "-c", "echo 'You hit your usage limit' >&2; exit 1"]
 [agents.fake]
-worker = ["sh", "-c", "grep -q -e 'Crash on start' -e CLAUDE.md -e vulnerabilities && echo fixed > fix.txt"]
+worker = ["sh", "-c", "grep -q -e 'Crash on start' -e CLAUDE.md -e vulnerabilities -e 'CI checks' && echo fixed > fix.txt"]
 reviewer = ["sh", "-c", "echo APPROVE"]
 [agents.rev]
 reviewer = ["sh", "-c", "echo {verdict}; echo because"]
@@ -607,11 +607,26 @@ fn failed_scan_is_reported() {
         std::fs::Permissions::from_mode(0o755),
     )
     .unwrap();
+    script(&f, "trivy", "exit 1");
     let out = f.lastout(&["run", "--only", "vulns"]);
     let report = String::from_utf8_lossy(&out.stdout);
     assert!(
         report.contains("scan failed: error when retrieving vulns"),
         "{report}"
+    );
+
+    let trivy = r#"{"Results":[{"Vulnerabilities":[{"VulnerabilityID":"CVE-9","PkgName":"tar","Severity":"HIGH","FixedVersion":""}]}]}"#;
+    script(&f, "trivy", &format!("echo '{trivy}'"));
+    let out = f.lastout(&["run", "--only", "vulns"]);
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        report.contains("scanned with trivy: osv-scanner failed"),
+        "{report}"
+    );
+    assert!(report.contains("1 new (1 high): CVE-9 (tar)"), "{report}");
+    assert!(
+        !f.dir.path().join("pr.txt").exists(),
+        "no fix run without a fixed version"
     );
 }
 
@@ -627,7 +642,7 @@ fn script(f: &Fixture, name: &str, body: &str) {
 fn findings_become_one_fix_pr_and_are_not_retried() {
     let f = fixture();
     f.with_agents("APPROVE");
-    let report = r#"{"results":[{"packages":[{"package":{"name":"tar"},"vulnerabilities":[{"id":"GHSA-1"}]}]}]}"#;
+    let report = r#"{"results":[{"packages":[{"package":{"name":"tar"},"vulnerabilities":[{"id":"GHSA-1","affected":[{"ranges":[{"events":[{"fixed":"2.0"}]}]}]}],"groups":[{"ids":["GHSA-1"],"max_severity":"9.1"}]}]}]}"#;
     script(&f, "osv-scanner", &format!("echo '{report}'; exit 1"));
     let out = f.lastout(&["run", "--only", "vulns"]);
     let pr = std::fs::read_to_string(f.dir.path().join("pr.txt")).unwrap_or_default();
@@ -655,10 +670,10 @@ fn fix_vulns_off_only_reports() {
         format!("fix_vulns = false\n{config}"),
     )
     .unwrap();
-    let report = r#"{"results":[{"packages":[{"package":{"name":"tar"},"vulnerabilities":[{"id":"GHSA-1"}]}]}]}"#;
+    let report = r#"{"results":[{"packages":[{"package":{"name":"tar"},"vulnerabilities":[{"id":"GHSA-1","affected":[{"ranges":[{"events":[{"fixed":"2.0"}]}]}]}],"groups":[{"ids":["GHSA-1"],"max_severity":"9.1"}]}]}]}"#;
     script(&f, "osv-scanner", &format!("echo '{report}'; exit 1"));
     let out = f.lastout(&["run", "--only", "vulns"]);
-    assert!(String::from_utf8_lossy(&out.stdout).contains("1 new: GHSA-1 (tar)"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 new (1 critical): GHSA-1 (tar)"));
     assert!(!f.dir.path().join("pr.txt").exists());
 }
 
@@ -767,4 +782,226 @@ fn own_agent_session_does_not_make_repo_busy() {
     let out = f.lastout(&["run", "--only", "sync"]);
     let report = String::from_utf8_lossy(&out.stdout);
     assert!(!report.contains("agent session active"), "{report}");
+}
+
+#[test]
+fn pull_works_beside_local_changes_and_gives_way_to_conflicts() {
+    let f = fixture();
+    let other = f.dir.path().join("other");
+    git(
+        f.dir.path(),
+        &[
+            "clone",
+            "--quiet",
+            f.dir.path().join("origin.git").to_str().unwrap(),
+            "other",
+        ],
+    );
+    let push = |text: &str| {
+        std::fs::write(other.join("shared.txt"), text).unwrap();
+        git(&other, &["add", "-A"]);
+        git(&other, &["commit", "--quiet", "-m", text]);
+        git(&other, &["push", "--quiet"]);
+    };
+    push("one");
+    std::fs::write(f.repo.join("untracked.txt"), "mine").unwrap();
+    let out = f.lastout(&["run", "--only", "sync"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("pulled 1 commits"));
+
+    push("two");
+    std::fs::write(f.repo.join("shared.txt"), "my edit").unwrap();
+    let out = f.lastout(&["run", "--only", "sync"]);
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        report.contains("fetched only: local changes or commits block the pull"),
+        "{report}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("shared.txt")).unwrap(),
+        "my edit"
+    );
+}
+
+#[test]
+fn own_failing_pr_gets_one_repair_and_healthy_ones_are_listed() {
+    let f = fixture();
+    f.with_agents("APPROVE");
+    git(&f.repo, &["checkout", "--quiet", "-b", "lastout/issue-7"]);
+    git(
+        &f.repo,
+        &["commit", "--quiet", "--allow-empty", "-m", "first try"],
+    );
+    git(
+        &f.repo,
+        &["push", "--quiet", "-u", "origin", "lastout/issue-7"],
+    );
+    git(&f.repo, &["checkout", "--quiet", "main"]);
+    let prs = r#"[{"number":5,"title":"Fix #7","url":"u5","headRefName":"lastout/issue-7","statusCheckRollup":[{"name":"build","conclusion":"FAILURE"}]},
+                  {"number":6,"title":"Docs","url":"u6","headRefName":"lastout/docs-1","statusCheckRollup":[{"conclusion":"SUCCESS"}]}]"#;
+    std::fs::write(f.dir.path().join("prs.json"), prs).unwrap();
+    let tip = |f: &Fixture| {
+        let out = Command::new("git")
+            .args(["rev-parse", "lastout/issue-7"])
+            .current_dir(f.dir.path().join("origin.git"))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let before = tip(&f);
+
+    let out = f.lastout(&["run", "--dry-run", "--only", "prs"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("would try to repair #5"));
+    assert_eq!(tip(&f), before);
+
+    let out = f.lastout(&["run", "--only", "prs"]);
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        report.contains("#5 repaired by fake, approved by rev, pushed"),
+        "{report}"
+    );
+    assert!(
+        report.contains("1 LastOut PRs wait for you: #6"),
+        "{report}"
+    );
+    let after = tip(&f);
+    assert_ne!(after, before, "the fix must reach the PR branch");
+
+    let out = f.lastout(&["run", "--only", "prs"]);
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(report.contains("#5 Fix #7: failing checks"), "{report}");
+    assert_eq!(tip(&f), after, "one repair try per PR");
+}
+
+#[test]
+fn rejected_repair_leaves_the_pr_branch_alone() {
+    let f = fixture();
+    f.with_agents("REJECT");
+    git(&f.repo, &["checkout", "--quiet", "-b", "lastout/issue-7"]);
+    git(
+        &f.repo,
+        &["commit", "--quiet", "--allow-empty", "-m", "first try"],
+    );
+    git(
+        &f.repo,
+        &["push", "--quiet", "-u", "origin", "lastout/issue-7"],
+    );
+    git(&f.repo, &["checkout", "--quiet", "main"]);
+    let prs = r#"[{"number":5,"title":"Fix #7","url":"u5","headRefName":"lastout/issue-7","statusCheckRollup":[{"name":"build","conclusion":"FAILURE"}]}]"#;
+    std::fs::write(f.dir.path().join("prs.json"), prs).unwrap();
+    let out = f.lastout(&["run", "--only", "prs"]);
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        report.contains("#5 not repaired, rev rejected the fix: because"),
+        "{report}"
+    );
+    let local = Command::new("git")
+        .args([
+            "rev-list",
+            "--count",
+            "origin/lastout/issue-7..lastout/issue-7",
+        ])
+        .current_dir(&f.repo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&local.stdout).trim(),
+        "0",
+        "rejected commit must not stay on the branch"
+    );
+}
+
+#[test]
+fn todays_commits_are_reviewed_once() {
+    let f = fixture();
+    git(&f.repo, &["config", "user.email", "t@example.com"]);
+    let calls = f.dir.path().join("review-calls.txt");
+    let config = format!(
+        "armed = true\nreviewer = [\"rev\"]\n[agents.rev]\nreviewer = [\"sh\", \"-c\", \"cat >> {}; echo 'src/a.rs:4: off by one'; echo 'src/b.rs:9: unchecked index'\"]\n",
+        calls.display()
+    );
+    std::fs::write(f.dir.path().join("config.toml"), config).unwrap();
+    f.lastout(&["run", "--only", "review"]);
+    assert!(calls.exists(), "the fixture's first commit is from today");
+    std::fs::remove_file(&calls).unwrap();
+    f.lastout(&["run", "--only", "review"]);
+    assert!(!calls.exists(), "the same commits are not reviewed twice");
+
+    std::fs::write(f.repo.join("a.txt"), "new line").unwrap();
+    git(&f.repo, &["add", "-A"]);
+    git(&f.repo, &["commit", "--quiet", "-m", "todays work"]);
+    let out = f.lastout(&["run", "--only", "review"]);
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        report.contains("review: 2 findings by rev in 1 commits: src/a.rs:4: off by one; src/b.rs:9: unchecked index"),
+        "{report}"
+    );
+    assert!(
+        std::fs::read_to_string(&calls)
+            .unwrap()
+            .contains("todays work")
+    );
+}
+
+#[test]
+fn bot_account_uploads_report_file_then_posts_it() {
+    let f = fixture();
+    let (stdin, argv) = (
+        f.dir.path().join("curl-stdin.txt"),
+        f.dir.path().join("curl-argv.txt"),
+    );
+    script(
+        &f,
+        "curl",
+        &format!(
+            "echo \"$@\" >> {}\nin=$(cat)\necho \"$in\" >> {}\ncase \"$in\" in *api/v4/files*) echo '{{\"file_infos\":[{{\"id\":\"file1\"}}]}}';; esac",
+            argv.display(),
+            stdin.display()
+        ),
+    );
+    let bot = [
+        ("LASTOUT_MATTERMOST_URL", "https://chat.example.com/"),
+        ("LASTOUT_MATTERMOST_TOKEN", "sekrit"),
+        ("LASTOUT_MATTERMOST_CHANNEL", "chan9"),
+        (
+            "LASTOUT_MATTERMOST_WEBHOOK",
+            "https://chat.example.com/hooks/unused",
+        ),
+    ];
+    f.lastout_env(&["run", "--only", "sync"], &bot);
+    let (stdin, argv) = (
+        std::fs::read_to_string(&stdin).unwrap(),
+        std::fs::read_to_string(&argv).unwrap(),
+    );
+    assert!(
+        stdin.contains("https://chat.example.com/api/v4/files") && stdin.contains("api/v4/posts"),
+        "{stdin}"
+    );
+    assert!(
+        stdin.contains("Bearer sekrit") && !stdin.contains("hooks/unused"),
+        "{stdin}"
+    );
+    assert!(
+        !argv.contains("sekrit"),
+        "token must not be in argv: {argv}"
+    );
+    assert!(
+        argv.contains("channel_id=chan9") && argv.contains("lastout-report.md"),
+        "{argv}"
+    );
+    let night = std::fs::read_dir(f.dir.path().join("state"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|e| e.path().join("mattermost.json").exists())
+        .unwrap()
+        .path();
+    let body = std::fs::read_to_string(night.join("mattermost.json")).unwrap();
+    assert!(
+        body.contains("\"file_ids\":[\"file1\"]") && body.contains("chan9"),
+        "{body}"
+    );
+    assert!(
+        std::fs::read_to_string(night.join("lastout-report.md"))
+            .unwrap()
+            .contains("sync")
+    );
 }

@@ -90,32 +90,93 @@ pub fn last_report(state: &Path) -> Result<String> {
     Ok(std::fs::read_to_string(last)?)
 }
 
-/// Posts the report to a Mattermost incoming webhook when LASTOUT_MATTERMOST_WEBHOOK is set.
+/// Posts the report to Mattermost: as a bot with the report attached as a file when
+/// LASTOUT_MATTERMOST_URL, _TOKEN and _CHANNEL are set, else to the webhook in LASTOUT_MATTERMOST_WEBHOOK.
 pub fn send_to_mattermost(dir: &Path, report: &str) -> Result<()> {
-    let Some(url) = std::env::var("LASTOUT_MATTERMOST_WEBHOOK")
-        .ok()
-        .filter(|u| !u.is_empty())
-    else {
+    let var = |name: &str| {
+        std::env::var(format!("LASTOUT_MATTERMOST_{name}"))
+            .ok()
+            .filter(|v| !v.is_empty())
+    };
+    let body = dir.join("mattermost.json");
+    let json_body = [
+        "--header",
+        "Content-Type: application/json",
+        "--data-binary",
+    ];
+    if let (Some(url), Some(token), Some(channel)) = (var("URL"), var("TOKEN"), var("CHANNEL")) {
+        let api = format!("{}/api/v4", url.trim_end_matches('/'));
+        let auth = format!("header = \"Authorization: Bearer {token}\"");
+        let file = dir.join("lastout-report.md");
+        std::fs::write(&file, report)?;
+        let uploaded = curl(
+            &[
+                "--form-string",
+                &format!("channel_id={channel}"),
+                "--form",
+                &format!("files=@{}", file.display()),
+            ],
+            &[&format!("url = \"{api}/files\""), &auth],
+        )?;
+        let uploaded: Value = serde_json::from_str(&uploaded).context("file upload answer")?;
+        let id = uploaded["file_infos"][0]["id"]
+            .as_str()
+            .context("file upload gave no file id")?;
+        let lines = report.lines().filter(|l| l.starts_with("- ")).count();
+        let repos = report.lines().filter(|l| l.starts_with("## ")).count();
+        let heading = report
+            .lines()
+            .next()
+            .unwrap_or("LastOut")
+            .trim_start_matches("# ");
+        let message =
+            format!("**{heading}**: {lines} lines in {repos} sections, full report attached.");
+        std::fs::write(
+            &body,
+            json!({ "channel_id": channel, "message": message, "file_ids": [id] }).to_string(),
+        )?;
+        curl(
+            &[&json_body[..], &[&format!("@{}", body.display())]].concat(),
+            &[&format!("url = \"{api}/posts\""), &auth],
+        )?;
+        return Ok(());
+    }
+    let Some(url) = var("WEBHOOK") else {
         return Ok(());
     };
     // Mattermost rejects posts above 16383 characters.
     let text: String = report.chars().take(16000).collect();
-    let body = dir.join("mattermost.json");
     std::fs::write(&body, json!({ "text": text }).to_string())?;
-    // The URL is the secret, so curl reads it from stdin; argv shows up in `ps`.
+    curl(
+        &[&json_body[..], &[&format!("@{}", body.display())]].concat(),
+        &[&format!("url = \"{url}\"")],
+    )?;
+    Ok(())
+}
+
+/// Runs curl with the secret lines on stdin as a config file; argv shows up in `ps`.
+fn curl(args: &[&str], secret_config: &[&str]) -> Result<String> {
+    anyhow::ensure!(
+        secret_config
+            .iter()
+            .all(|line| line.matches('"').count() == 2 && !line.contains(['\n', '\\'])),
+        "Mattermost setting contains a quote, backslash or line break"
+    );
     let mut curl = Command::new("curl")
         .args(["--fail", "--silent", "--show-error", "--max-time", "30"])
-        .args(["--header", "Content-Type: application/json"])
-        .arg("--data-binary")
-        .arg(format!("@{}", body.display()))
+        .args(args)
         .args(["--config", "-"])
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .spawn()
         .context("spawn curl")?;
-    writeln!(curl.stdin.take().context("curl stdin")?, "url = \"{url}\"")?;
-    anyhow::ensure!(curl.wait()?.success(), "curl could not post the report");
-    Ok(())
+    curl.stdin
+        .take()
+        .context("curl stdin")?
+        .write_all(secret_config.join("\n").as_bytes())?;
+    let out = curl.wait_with_output()?;
+    anyhow::ensure!(out.status.success(), "curl could not reach Mattermost");
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 type Line = (String, String, String);

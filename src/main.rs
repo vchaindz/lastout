@@ -14,13 +14,14 @@ use std::path::{Path, PathBuf};
 use steps::{Ctx, Seen};
 
 type Step = fn(&mut Ctx, &Path) -> Result<()>;
-const REPO_STEPS: [(&str, Step); 7] = [
+const REPO_STEPS: [(&str, Step); 8] = [
     ("sync", steps::sync::run),
     ("cleanup", steps::cleanup::run),
     ("leftovers", steps::leftovers::run),
     ("vulns", steps::vulns::run),
     ("issues", steps::issues::run),
     ("docs", steps::docs::run),
+    ("review", steps::review::run),
     ("prs", steps::prs::run),
 ];
 const GLOBAL_STEPS: [&str; 3] = ["processes", "disk", "update"];

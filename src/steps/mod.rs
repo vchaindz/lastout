@@ -5,6 +5,7 @@ pub mod issues;
 pub mod leftovers;
 pub mod processes;
 pub mod prs;
+pub mod review;
 pub mod sync;
 pub mod update;
 pub mod vulns;
@@ -43,6 +44,10 @@ pub struct RepoSeen {
     pub docs_base: Option<String>,
     pub vulns: BTreeSet<String>,
     pub vulns_tried: BTreeSet<String>,
+    pub pr_repairs: BTreeSet<u64>,
+    pub reviewed_until: Option<DateTime<Utc>>,
+    /// Commits of the last review: git compares times by the second, so the boundary needs names.
+    pub reviewed: BTreeSet<String>,
 }
 
 impl Seen {
@@ -74,7 +79,7 @@ pub fn human(bytes: u64) -> String {
     }
 }
 
-const RULES: &str = "You run unattended overnight. Nobody can answer questions. Work only inside the current directory. \
+pub const RULES: &str = "You run unattended overnight. Nobody can answer questions. Work only inside the current directory. \
 Do not push, do not open pull requests, do not touch git remotes. Make the smallest change that does the job and follow the repo's own conventions.";
 
 /// Worker edits on a fresh worktree branch, reviewer judges the diff, LastOut pushes a draft PR on approval.
@@ -140,56 +145,87 @@ pub fn agent_branch(
     };
     // The worker's result exists from here on, so a problem keeps the branch and goes to the report.
     let outcome = (|| -> Result<String> {
-        if !is_clean(&wt)? {
-            git(&wt, &["add", "-A"])?;
-            git(&wt, &["commit", "--quiet", "-m", title])?;
-        }
-        if git(&wt, &["rev-list", "--count", &format!("{base}..HEAD")])? == "0" {
-            drop_wt()?;
-            git(repo, &["branch", "-D", branch])?;
-            return Ok(format!("{worker} made no changes for \"{title}\""));
-        }
-        let review = format!(
-            "Review the change `git diff {base}...HEAD` in this repository. It claims to do this: {title}\n\
-             Answer with APPROVE or REJECT alone on the first line, then at most ten short findings. \
-             REJECT when the change is wrong, unsafe, or unrelated to its claim. Do not edit files."
-        );
-        let reviewed = agents::run(ctx, repo, Role::Reviewer, &wt, &review, Some(&worker));
-        let (reviewer, text) = match reviewed {
-            Ok(result) => result,
-            Err(err) => {
+        Ok(match judge(ctx, repo, &wt, &base, title, &worker)? {
+            Change::None => {
+                drop_wt()?;
+                git(repo, &["branch", "-D", branch])?;
+                format!("{worker} made no changes for \"{title}\"")
+            }
+            Change::Unreviewed(why) => {
                 // The commit lives on the branch; the checkout would only fill the disk.
                 let _ = drop_wt();
-                return Ok(format!("{branch} kept local, not reviewed: {err:#}"));
+                format!("{branch} kept local, not reviewed: {why}")
             }
-        };
-        if !text.trim_start().starts_with("APPROVE") {
-            let why = text
-                .lines()
-                .find(|l| !l.trim().is_empty() && !l.contains("REJECT"))
-                .unwrap_or("no reason given");
-            let _ = drop_wt();
-            return Ok(format!(
-                "{branch} kept local, {reviewer} rejected: {}",
-                why.trim()
-            ));
-        }
-        let slug = github_slug(repo).context("origin is not a GitHub repo")?;
-        git(&wt, &["push", "--quiet", "-u", "origin", branch])?;
-        let body = format!(
-            "{body}\n\n## Review by {reviewer}\n\n{}\n\nPrepared overnight by LastOut, written by {worker}.",
-            text.trim()
-        );
-        let url = gh(
-            &wt,
-            &[
-                "pr", "create", "--repo", &slug, "--draft", "--base", &default, "--head", branch,
-                "--title", title, "--body", &body,
-            ],
-        )?;
-        Ok(format!("draft PR {}", url.lines().last().unwrap_or(&url)))
+            Change::Rejected { reviewer, why } => {
+                let _ = drop_wt();
+                format!("{branch} kept local, {reviewer} rejected: {why}")
+            }
+            Change::Approved { reviewer, review } => {
+                let slug = github_slug(repo).context("origin is not a GitHub repo")?;
+                git(&wt, &["push", "--quiet", "-u", "origin", branch])?;
+                let body = format!(
+                    "{body}\n\n## Review by {reviewer}\n\n{review}\n\nPrepared overnight by LastOut, written by {worker}."
+                );
+                let url = gh(
+                    &wt,
+                    &[
+                        "pr", "create", "--repo", &slug, "--draft", "--base", &default, "--head",
+                        branch, "--title", title, "--body", &body,
+                    ],
+                )?;
+                format!("draft PR {}", url.lines().last().unwrap_or(&url))
+            }
+        })
     })();
     let message = outcome.unwrap_or_else(|err| format!("{branch} kept, finish by hand: {err:#}"));
     ctx.night.event(repo, step, message);
     Ok(true)
+}
+
+pub enum Change {
+    None,
+    Unreviewed(String),
+    Rejected { reviewer: String, why: String },
+    Approved { reviewer: String, review: String },
+}
+
+/// Commits what the worker left in `wt`, then lets a different agent judge `git diff {base}...HEAD`.
+pub fn judge(
+    ctx: &mut Ctx,
+    repo: &Path,
+    wt: &Path,
+    base: &str,
+    title: &str,
+    worker: &str,
+) -> Result<Change> {
+    if !is_clean(wt)? {
+        git(wt, &["add", "-A"])?;
+        git(wt, &["commit", "--quiet", "-m", title])?;
+    }
+    if git(wt, &["rev-list", "--count", &format!("{base}..HEAD")])? == "0" {
+        return Ok(Change::None);
+    }
+    let review = format!(
+        "Review the change `git diff {base}...HEAD` in this repository. It claims to do this: {title}\n\
+         Answer with APPROVE or REJECT alone on the first line, then at most ten short findings. \
+         REJECT when the change is wrong, unsafe, or unrelated to its claim. Do not edit files."
+    );
+    let (reviewer, text) = match agents::run(ctx, repo, Role::Reviewer, wt, &review, Some(worker)) {
+        Ok(result) => result,
+        Err(err) => return Ok(Change::Unreviewed(format!("{err:#}"))),
+    };
+    if text.trim_start().starts_with("APPROVE") {
+        return Ok(Change::Approved {
+            reviewer,
+            review: text.trim().to_string(),
+        });
+    }
+    let why = text
+        .lines()
+        .find(|l| !l.trim().is_empty() && !l.contains("REJECT"))
+        .unwrap_or("no reason given");
+    Ok(Change::Rejected {
+        reviewer,
+        why: why.trim().to_string(),
+    })
 }
