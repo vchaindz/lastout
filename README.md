@@ -96,7 +96,8 @@ Details for each step: [Steps](#steps).
 - Agents cannot push. They edit in a separate worktree; LastOut pushes only after a second agent approved
   the diff.
 - It deletes a worktree or branch only when it is merged and clean. A worktree with local changes or
-  untracked files, a locked worktree, and the default branch always stay. A plain branch also needs an
+  untracked files, a worktree with ignored files other than build output (a `.env`, say), a locked
+  worktree, and the default branch always stay. A plain branch also needs an
   upstream that is gone, so a branch you just created is safe.
 - It kills no process and deletes no build output unless the config says so.
 - A repo with an agent session active in the last 30 minutes is left alone.

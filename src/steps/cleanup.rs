@@ -1,5 +1,6 @@
 use super::Ctx;
-use crate::git::{default_branch, gh, git, is_clean};
+use super::disk::BUILD_OUTPUT;
+use crate::git::{default_branch, gh, git};
 use anyhow::Result;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,23 @@ fn verdict(
     } else {
         Verdict::Keep("not merged")
     }
+}
+
+// `git worktree remove` deletes ignored files too, so only ignored build output may go with it.
+fn blocker(status: &str) -> Option<&'static str> {
+    status
+        .lines()
+        .find_map(|line| match line.strip_prefix("!! ") {
+            None => Some("has local changes"),
+            Some(path)
+                if Path::new(path)
+                    .components()
+                    .any(|part| BUILD_OUTPUT.iter().any(|name| part.as_os_str() == *name)) =>
+            {
+                None
+            }
+            Some(_) => Some("has ignored files"),
+        })
 }
 
 pub fn run(ctx: &mut Ctx, repo: &Path) -> Result<()> {
@@ -97,8 +115,10 @@ pub fn run(ctx: &mut Ctx, repo: &Path) -> Result<()> {
             Verdict::Keep("default branch")
         } else if wt.locked {
             Verdict::Keep("locked")
-        } else if !is_clean(&wt.path).unwrap_or(false) {
-            Verdict::Keep("has local changes")
+        } else if let Some(why) = git(&wt.path, &["status", "--porcelain", "--ignored"])
+            .map_or(Some("has local changes"), |status| blocker(&status))
+        {
+            Verdict::Keep(why)
         } else {
             verdict(true, merged.contains(branch), gone.contains(branch), || {
                 squashed(branch)
@@ -204,6 +224,23 @@ mod tests {
                 want,
                 "{worktree} {in_set} {gone} {pr}"
             );
+        }
+    }
+
+    #[test]
+    fn blocker_table() {
+        let cases = [
+            ("", None),
+            ("!! target/", None),
+            ("!! web/node_modules/", None),
+            ("!! .env", Some("has ignored files")),
+            ("!! target/\n!! .env", Some("has ignored files")),
+            ("!! targets/", Some("has ignored files")),
+            ("?? notes.md", Some("has local changes")),
+            ("M a.rs\n!! target/", Some("has local changes")),
+        ];
+        for (status, want) in cases {
+            assert_eq!(blocker(status), want, "{status:?}");
         }
     }
 
