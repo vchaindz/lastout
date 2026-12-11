@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use walkdir::WalkDir;
 
-const BUILD_OUTPUT: [&str; 4] = ["target", "node_modules", "dist", ".venv"];
+pub(super) const BUILD_OUTPUT: [&str; 4] = ["target", "node_modules", "dist", ".venv"];
 
 /// Build output in repos nobody touched for `stale_days`. Reported always, deleted only with `reclaim_disk`.
 pub fn run(ctx: &mut Ctx, discovered: &[PathBuf]) {
